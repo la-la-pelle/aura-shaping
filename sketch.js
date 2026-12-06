@@ -1,5 +1,5 @@
-// aura-shaping: gradient orbs that bubble off your fingertips via webcam
-// Keys: V = camera on/off, B = light/night background, C = clear orbs, H = help
+// aura-shaping: drifting, blending aura ribbons from your fingertips via webcam
+// Keys: V = camera on/off, C = clear, H = help
 
 // ---------- palette ----------
 const AQUA = "#28A99E";
@@ -7,48 +7,59 @@ const LIGHT_AQUA = "#9EE5DF";
 const CORAL = "#FF6F91";
 const TANGERINE = "#FF8E3C";
 const WARM_WHITE = "#FAF9F6";
-const NIGHT = "#0F2F2C"; // deep teal for night mode, derived from the aqua
+const BG_TEAL = "#0E2B2A";  // deep background, derived from the aqua
+const BG_PLUM = "#24142B";  // deep plum the coral blends into
 
-// gradient pairs [inner, outer] with weights, so aqua leads and coral/tangerine accent
-const ORB_STYLES = [
-  { a: AQUA,       b: LIGHT_AQUA, w: 30 },
-  { a: LIGHT_AQUA, b: AQUA,       w: 20 },
-  { a: LIGHT_AQUA, b: WARM_WHITE, w: 15 },
-  { a: CORAL,      b: TANGERINE,  w: 12 },
-  { a: TANGERINE,  b: CORAL,      w: 8  },
-  { a: LIGHT_AQUA, b: CORAL,      w: 10 }, // iridescent mix
-  { a: AQUA,       b: TANGERINE,  w: 5  },
+// each finger: [head color, color it melts into down the trail]
+// thumb, index, middle, ring, pinky (same on both hands)
+const FINGER_COLORS = [
+  [AQUA, LIGHT_AQUA],
+  [LIGHT_AQUA, CORAL],
+  [CORAL, TANGERINE],
+  [TANGERINE, CORAL],
+  [WARM_WHITE, AQUA],
 ];
 
 // ---------- settings to play with ----------
-const MAX_ORBS = 450;      // cap for performance
-const ORB_MIN = 6;         // smallest orb radius
-const ORB_MAX = 34;        // largest orb radius
-const LIFE_MIN = 50;       // frames an orb lives (min)
-const LIFE_MAX = 130;      // frames an orb lives (max)
-const BUOYANCY = 0.25;     // how much orbs float upward
+const TRAIL_LEN = 70;      // how long each trail is
+const STRANDS = 3;         // intertwined ribbons per finger
+const WAVE = 0.12;         // how tightly strands twist (lower = longer, silkier waves)
+const UNRAVEL = 45;        // how far strands spread apart toward the tail
+const FLOW = 0.7;          // strength of the drifting smoke motion
+const RES = 0.35;          // aura buffer resolution; lower = softer + faster
+const VIDEO_ALPHA = 40;    // 0..255 camera visibility
 const SMOOTH = 0.45;       // fingertip smoothing, 0..1
-const VIDEO_ALPHA = 70;    // 0..255 camera visibility
 // -------------------------------------------
 
-const TIPS = [4, 8, 12, 16, 20]; // thumb, index, middle, ring, pinky
+const TIPS = [4, 8, 12, 16, 20];
 
-let handPose, video;
+let handPose, video, aura, actx, ctx;
 let hands = [];
-let prev = {};
-let orbs = [];
+let trails = {};
+let blobs = [];
 let showVideo = true;
 let showHelp = true;
-let nightMode = false;
-let ctx;
+let rgb = {};
 
 function preload() {
   handPose = ml5.handPose({ maxHands: 2, flipped: true });
 }
 
 function setup() {
+  pixelDensity(1); // keeps it smooth on retina screens
   createCanvas(windowWidth, windowHeight);
   ctx = drawingContext;
+  makeAuraBuffer();
+
+  for (const hex of [AQUA, LIGHT_AQUA, CORAL, TANGERINE, WARM_WHITE, BG_TEAL, BG_PLUM]) {
+    rgb[hex] = hexToRgb(hex);
+  }
+
+  // big slow ambient blobs
+  [AQUA, CORAL, AQUA, TANGERINE].forEach((c, i) => {
+    blobs.push({ c, seed: i * 100, x: random(width), y: random(height) });
+  });
+
   video = createCapture(VIDEO, { flipped: true });
   video.size(640, 480);
   video.hide();
@@ -56,8 +67,11 @@ function setup() {
 }
 
 function draw() {
-  background(nightMode ? NIGHT : WARM_WHITE);
+  const t = millis() / 1000;
   const fit = videoFit();
+
+  drawBackground();
+  drawBlobs(t);
 
   if (showVideo && video.loadedmetadata) {
     tint(255, VIDEO_ALPHA);
@@ -65,140 +79,232 @@ function draw() {
     noTint();
   }
 
-  const seen = new Set();
+  trackFingers(fit);
+  updateTrails(t);
+
+  actx.clearRect(0, 0, aura.width, aura.height);
+  drawRibbons(t);
+
+  // layer the soft aura over everything
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(aura.elt, 0, 0, width, height);
+  ctx.restore();
+
+  drawFingertipLights();
+  if (showHelp) drawHelp();
+}
+
+// ---------- tracking ----------
+
+function trackFingers(fit) {
+  for (const k in trails) trails[k].active = false;
 
   for (const hand of hands) {
     const side = hand.handedness || "hand";
-    const palm = palmCenter(hand, fit);
-    drawPalmHalo(palm.x, palm.y, palm.size);
-
     TIPS.forEach((tipIndex, f) => {
       const kp = hand.keypoints[tipIndex];
       if (!kp) return;
       const key = side + f;
-      seen.add(key);
-
       const target = { x: fit.x + kp.x * fit.s, y: fit.y + kp.y * fit.s };
-      const last = prev[key];
-      if (!last) { prev[key] = target; return; }
 
-      const cur = {
-        x: lerp(last.x, target.x, SMOOTH),
-        y: lerp(last.y, target.y, SMOOTH),
+      let tr = trails[key];
+      if (!tr) tr = trails[key] = { f, pts: [], head: target };
+
+      const head = {
+        x: lerp(tr.head.x, target.x, SMOOTH),
+        y: lerp(tr.head.y, target.y, SMOOTH),
       };
-      const dx = cur.x - last.x, dy = cur.y - last.y;
-      const speed = Math.hypot(dx, dy);
+      const dx = head.x - tr.head.x, dy = head.y - tr.head.y;
 
-      if (speed < width * 0.25) emitOrbs(last, cur, dx, dy, speed);
-      prev[key] = cur;
+      // big jump = tracking glitch or hand re-entering: restart this trail
+      if (Math.hypot(dx, dy) > width * 0.25) tr.pts = [];
+
+      tr.head = head;
+      tr.active = true;
+      tr.pts.unshift({ x: head.x, y: head.y, vx: dx * 0.08, vy: dy * 0.08, age: 0 });
     });
   }
-  for (const key in prev) if (!seen.has(key)) delete prev[key];
-
-  updateAndDrawOrbs();
-  if (showHelp) drawHelp();
 }
 
-// ---------- orbs ----------
-
-function emitOrbs(a, b, dx, dy, speed) {
-  // slow hands: occasional big lazy bubbles. fast hands: streams of smaller ones
-  const chance = constrain(speed / 6, 0.12, 1);
-  if (random() > chance) return;
-
-  const count = constrain(Math.ceil(speed / 16), 1, 4);
-  for (let i = 0; i < count; i++) {
-    const t = count === 1 ? 1 : i / (count - 1);
-    const sizeBias = constrain(map(speed, 0, 40, 1, 0.35), 0.35, 1);
-    const style = pickStyle();
-    orbs.push({
-      x: lerp(a.x, b.x, t) + random(-4, 4),
-      y: lerp(a.y, b.y, t) + random(-4, 4),
-      vx: dx * 0.12 + random(-0.6, 0.6),
-      vy: dy * 0.12 + random(-0.6, 0.6),
-      r: random(ORB_MIN, ORB_MAX) * sizeBias + ORB_MIN * 0.5,
-      age: 0,
-      life: random(LIFE_MIN, LIFE_MAX),
-      wobble: random(TWO_PI),
-      c1: hexToRgb(style.a),
-      c2: hexToRgb(style.b),
-    });
-  }
-  if (orbs.length > MAX_ORBS) orbs.splice(0, orbs.length - MAX_ORBS);
-}
-
-function updateAndDrawOrbs() {
-  for (let i = orbs.length - 1; i >= 0; i--) {
-    const o = orbs[i];
-    o.age++;
-    if (o.age > o.life) { orbs.splice(i, 1); continue; }
-
-    o.vx *= 0.96;
-    o.vy = o.vy * 0.96 - BUOYANCY * 0.05;
-    o.x += o.vx + Math.sin(o.wobble + o.age * 0.06) * 0.35;
-    o.y += o.vy;
-
-    const t = o.age / o.life;
-    // quick swell in, slow fade out
-    const grow = t < 0.15 ? easeOut(t / 0.15) : 1 + (t - 0.15) * 0.25;
-    const alpha = t < 0.15 ? t / 0.15 : 1 - easeIn((t - 0.15) / 0.85);
-    drawOrb(o.x, o.y, o.r * grow, o.c1, o.c2, alpha);
+function updateTrails(t) {
+  for (const key in trails) {
+    const tr = trails[key];
+    for (const p of tr.pts) {
+      // flow field makes the trail drift and curl like smoke
+      const a = noise(p.x * 0.0015, p.y * 0.0015, t * 0.1) * TWO_PI * 2;
+      p.vx = p.vx * 0.95 + Math.cos(a) * FLOW * 0.08;
+      p.vy = p.vy * 0.95 + Math.sin(a) * FLOW * 0.08 - 0.02;
+      p.x += p.vx;
+      p.y += p.vy;
+      p.age++;
+    }
+    while (tr.pts.length > TRAIL_LEN) tr.pts.pop();
+    // when the finger leaves, the trail keeps drifting and burns down from the head
+    if (!tr.active) tr.pts.shift();
+    if (!tr.active && tr.pts.length < 2) delete trails[key];
   }
 }
 
-function drawOrb(x, y, r, c1, c2, a) {
-  if (r <= 0.5 || a <= 0.01) return;
+// ---------- drawing ----------
 
-  // soft outer glow
-  const halo = ctx.createRadialGradient(x, y, r * 0.6, x, y, r * 1.9);
-  halo.addColorStop(0, rgba(c1, 0.22 * a));
-  halo.addColorStop(1, rgba(c1, 0));
-  ctx.fillStyle = halo;
-  ctx.beginPath();
-  ctx.arc(x, y, r * 1.9, 0, Math.PI * 2);
-  ctx.fill();
-
-  // body: light source top-left, color deepening toward the edge
-  const body = ctx.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.05, x, y, r);
-  body.addColorStop(0, rgba({ r: 255, g: 255, b: 255 }, 0.9 * a));
-  body.addColorStop(0.3, rgba(c1, 0.8 * a));
-  body.addColorStop(0.85, rgba(c2, 0.55 * a));
-  body.addColorStop(1, rgba(c2, 0.2 * a));
-  ctx.fillStyle = body;
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.fill();
-
-  // thin bubble rim
-  ctx.strokeStyle = rgba(c2, 0.6 * a);
-  ctx.lineWidth = Math.max(1, r * 0.06);
-  ctx.stroke();
-
-  // specular highlight
-  ctx.fillStyle = rgba({ r: 255, g: 255, b: 255 }, 0.75 * a);
-  ctx.beginPath();
-  ctx.ellipse(x - r * 0.38, y - r * 0.42, r * 0.18, r * 0.11, -0.6, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawPalmHalo(x, y, size) {
-  const c = hexToRgb(LIGHT_AQUA);
-  const g = ctx.createRadialGradient(x, y, 0, x, y, size);
-  g.addColorStop(0, rgba(c, nightMode ? 0.35 : 0.45));
-  g.addColorStop(1, rgba(c, 0));
+function drawBackground() {
+  const g = ctx.createRadialGradient(width * 0.3, height * 0.4, 0, width * 0.5, height * 0.5, max(width, height) * 0.8);
+  g.addColorStop(0, BG_TEAL);
+  g.addColorStop(1, BG_PLUM);
   ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(x, y, size, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.fillRect(0, 0, width, height);
+}
+
+function drawBlobs(t) {
+  // hands gently pull the ambient aura toward them
+  let pull = null;
+  const live = Object.values(trails).filter((tr) => tr.active);
+  if (live.length) {
+    pull = { x: 0, y: 0 };
+    for (const tr of live) { pull.x += tr.head.x; pull.y += tr.head.y; }
+    pull.x /= live.length; pull.y /= live.length;
+  }
+
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  const R = min(width, height) * 0.45;
+  for (const b of blobs) {
+    let tx = noise(b.seed, t * 0.05) * width;
+    let ty = noise(b.seed + 50, t * 0.05) * height;
+    if (pull) { tx = lerp(tx, pull.x, 0.12); ty = lerp(ty, pull.y, 0.12); }
+    b.x = lerp(b.x, tx, 0.02);
+    b.y = lerp(b.y, ty, 0.02);
+
+    const c = rgb[b.c];
+    const g = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, R);
+    g.addColorStop(0, rgba(c, 0.24));
+    g.addColorStop(1, rgba(c, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(b.x - R, b.y - R, R * 2, R * 2);
+  }
+  ctx.restore();
+}
+
+function drawRibbons(t) {
+  actx.save();
+  actx.scale(RES, RES);
+  actx.globalCompositeOperation = "screen"; // blends colors without blowing out to white
+  actx.lineCap = "round";
+  actx.lineJoin = "round";
+
+  for (const key in trails) {
+    const tr = trails[key];
+    const pts = tr.pts;
+    if (pts.length < 3) continue;
+
+    const [hexA, hexB] = FINGER_COLORS[tr.f];
+    const nextB = FINGER_COLORS[(tr.f + 1) % 5][1];
+    // colors slowly breathe between their pair so it never looks static
+    const blend = noise(tr.f * 10, t * 0.2);
+    const cA = rgb[hexA], cB = rgb[hexB], cN = rgb[nextB];
+    const strandColors = [
+      [cA, mix(cA, cB, blend)],
+      [mix(cA, cB, 0.5), cB],
+      [cA, mix(cB, cN, blend)],
+    ];
+
+    for (let s = 0; s < STRANDS; s++) {
+      const path = strandPath(pts, s, t);
+      const head = path[0], tail = path[path.length - 1];
+      const [c1, c2] = strandColors[s % strandColors.length];
+
+      const grad = actx.createLinearGradient(head.x, head.y, tail.x, tail.y);
+      grad.addColorStop(0, rgba(c1, 0.75));
+      grad.addColorStop(0.5, rgba(mix(c1, c2, 0.6), 0.5));
+      grad.addColorStop(1, rgba(c2, 0));
+
+      // wide hazy pass
+      actx.strokeStyle = grad;
+      actx.globalAlpha = 0.25;
+      actx.lineWidth = 36 - s * 7;
+      tracePath(path);
+      actx.stroke();
+
+      // fine luminous thread
+      actx.globalAlpha = 0.5;
+      actx.lineWidth = 2;
+      actx.stroke();
+    }
+  }
+  actx.restore();
+}
+
+// offsets each strand sideways with a travelling wave so they twist around each other
+function strandPath(pts, s, t) {
+  const out = [];
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const q = pts[Math.min(i + 1, n - 1)];
+    const r = pts[Math.max(i - 1, 0)];
+    let nx = -(q.y - r.y), ny = q.x - r.x;
+    const len = Math.hypot(nx, ny) || 1;
+    nx /= len; ny /= len;
+    const k = i / (n - 1);
+    const amp = 3 + k * UNRAVEL;
+    const off = Math.sin(i * WAVE - t * 1.2 + s * 2.1) * amp;
+    out.push({ x: p.x + nx * off, y: p.y + ny * off });
+  }
+  return out;
+}
+
+function tracePath(path) {
+  actx.beginPath();
+  actx.moveTo(path[0].x, path[0].y);
+  for (let i = 1; i < path.length - 1; i++) {
+    const mx = (path[i].x + path[i + 1].x) / 2;
+    const my = (path[i].y + path[i + 1].y) / 2;
+    actx.quadraticCurveTo(path[i].x, path[i].y, mx, my);
+  }
+}
+
+function drawFingertipLights() {
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (const key in trails) {
+    const tr = trails[key];
+    if (!tr.active) continue;
+    const c = rgb[FINGER_COLORS[tr.f][0]];
+    const { x, y } = tr.head;
+
+    const halo = ctx.createRadialGradient(x, y, 0, x, y, 34);
+    halo.addColorStop(0, rgba(c, 0.55));
+    halo.addColorStop(1, rgba(c, 0));
+    ctx.fillStyle = halo;
+    ctx.fillRect(x - 34, y - 34, 68, 68);
+
+    const core = ctx.createRadialGradient(x, y, 0, x, y, 7);
+    core.addColorStop(0, "rgba(255,255,255,0.95)");
+    core.addColorStop(1, rgba(c, 0));
+    ctx.fillStyle = core;
+    ctx.fillRect(x - 7, y - 7, 14, 14);
+  }
+  ctx.restore();
+}
+
+function drawHelp() {
+  noStroke();
+  fill(250, 180);
+  textSize(14);
+  textAlign(LEFT, TOP);
+  const status = hands.length ? hands.length + " hand(s)" : "show your hands to the camera";
+  text(status + "   |   V camera   C clear   H hide this", 16, 16);
 }
 
 // ---------- helpers ----------
 
-function pickStyle() {
-  const total = ORB_STYLES.reduce((s, o) => s + o.w, 0);
-  let n = random(total);
-  for (const s of ORB_STYLES) { if ((n -= s.w) <= 0) return s; }
-  return ORB_STYLES[0];
+function makeAuraBuffer() {
+  aura = createGraphics(Math.ceil(width * RES), Math.ceil(height * RES));
+  aura.pixelDensity(1);
+  actx = aura.drawingContext;
 }
 
 function hexToRgb(hex) {
@@ -206,20 +312,12 @@ function hexToRgb(hex) {
   return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
 }
 
-function rgba(c, a) {
-  return `rgba(${c.r},${c.g},${c.b},${Math.max(0, Math.min(1, a))})`;
+function mix(a, b, k) {
+  return { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k };
 }
 
-function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
-function easeIn(t) { return t * t; }
-
-function palmCenter(hand, fit) {
-  const ids = [0, 5, 9, 13, 17];
-  let sx = 0, sy = 0;
-  for (const i of ids) { sx += hand.keypoints[i].x; sy += hand.keypoints[i].y; }
-  const w = hand.keypoints[0], m = hand.keypoints[9];
-  const size = dist(w.x, w.y, m.x, m.y) * fit.s * 1.6;
-  return { x: fit.x + (sx / ids.length) * fit.s, y: fit.y + (sy / ids.length) * fit.s, size };
+function rgba(c, a) {
+  return `rgba(${c.r | 0},${c.g | 0},${c.b | 0},${Math.max(0, Math.min(1, a))})`;
 }
 
 function videoFit() {
@@ -228,23 +326,14 @@ function videoFit() {
   return { s, w: vw * s, h: vh * s, x: (width - vw * s) / 2, y: (height - vh * s) / 2 };
 }
 
-function drawHelp() {
-  noStroke();
-  fill(nightMode ? 250 : 40, 200);
-  textSize(14);
-  textAlign(LEFT, TOP);
-  const status = hands.length ? hands.length + " hand(s)" : "show your hands to the camera";
-  text(status + "   |   V camera   B light/night   C clear   H hide this", 16, 16);
-}
-
 function keyPressed() {
   const k = key.toLowerCase();
   if (k === "v") showVideo = !showVideo;
-  if (k === "b") nightMode = !nightMode;
-  if (k === "c") orbs = [];
+  if (k === "c") { trails = {}; aura.clear(); }
   if (k === "h") showHelp = !showHelp;
 }
 
 function windowResized() {
   resizeCanvas(windowWidth, windowHeight);
+  makeAuraBuffer();
 }
