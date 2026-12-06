@@ -21,14 +21,15 @@ const FINGER_COLORS = [
 ];
 
 // ---------- settings to play with ----------
-const TRAIL_LEN = 70;      // how long each trail is
-const STRANDS = 3;         // intertwined ribbons per finger
-const WAVE = 0.12;         // how tightly strands twist (lower = longer, silkier waves)
-const UNRAVEL = 45;        // how far strands spread apart toward the tail
-const FLOW = 0.7;          // strength of the drifting smoke motion
+const TRAIL_LIFE = 50;     // frames a trail point lives (longer = longer comet tail)
+const BODY = 34;           // trail thickness near the fingertip (px)
+const SPREAD = 1.8;        // how much wider the trail gets as it fades (1 = no widening)
+const BRIGHTNESS = 0.42;   // overall trail intensity
+const DRIFT_UP = 0.35;     // how much the trail floats upward as it fades
+const DRIFT_SWAY = 0.25;   // gentle sideways sway
 const RES = 0.35;          // aura buffer resolution; lower = softer + faster
 const VIDEO_ALPHA = 40;    // 0..255 camera visibility
-const SMOOTH = 0.45;       // fingertip smoothing, 0..1
+const SMOOTH = 0.3;        // fingertip smoothing, 0..1 (lower = smoother, a little laggier)
 // -------------------------------------------
 
 const TIPS = [4, 8, 12, 16, 20];
@@ -40,6 +41,7 @@ let blobs = [];
 let showVideo = true;
 let showHelp = true;
 let rgb = {};
+let sprites = {};
 
 function preload() {
   handPose = ml5.handPose({ maxHands: 2, flipped: true });
@@ -54,6 +56,7 @@ function setup() {
   for (const hex of [AQUA, LIGHT_AQUA, CORAL, TANGERINE, WARM_WHITE, BG_TEAL, BG_PLUM]) {
     rgb[hex] = hexToRgb(hex);
   }
+  makeSprites();
 
   // big slow ambient blobs
   [AQUA, CORAL, AQUA, TANGERINE].forEach((c, i) => {
@@ -124,7 +127,12 @@ function trackFingers(fit) {
 
       tr.head = head;
       tr.active = true;
-      tr.pts.unshift({ x: head.x, y: head.y, vx: dx * 0.08, vy: dy * 0.08, age: 0 });
+      // only lay down a new point once the finger has moved a bit; a still finger
+      // lets its tail drift away and shrink back to the glowing tip
+      const last = tr.pts[0];
+      if (!last || Math.hypot(head.x - last.x, head.y - last.y) > 3) {
+        tr.pts.unshift({ x: head.x, y: head.y, vx: dx * 0.05, vy: dy * 0.05, age: 0 });
+      }
     });
   }
 }
@@ -133,18 +141,16 @@ function updateTrails(t) {
   for (const key in trails) {
     const tr = trails[key];
     for (const p of tr.pts) {
-      // flow field makes the trail drift and curl like smoke
-      const a = noise(p.x * 0.0015, p.y * 0.0015, t * 0.1) * TWO_PI * 2;
-      p.vx = p.vx * 0.95 + Math.cos(a) * FLOW * 0.08;
-      p.vy = p.vy * 0.95 + Math.sin(a) * FLOW * 0.08 - 0.02;
+      // one gentle sway per trail (not per point) keeps the shape smooth
+      const sway = (noise(tr.f * 7 + key.length, t * 0.3) - 0.5) * DRIFT_SWAY;
+      p.vx = p.vx * 0.92 + sway * 0.1;
+      p.vy = p.vy * 0.92 - DRIFT_UP * 0.04;
       p.x += p.vx;
       p.y += p.vy;
       p.age++;
     }
-    while (tr.pts.length > TRAIL_LEN) tr.pts.pop();
-    // when the finger leaves, the trail keeps drifting and burns down from the head
-    if (!tr.active) tr.pts.shift();
-    if (!tr.active && tr.pts.length < 2) delete trails[key];
+    while (tr.pts.length && tr.pts[tr.pts.length - 1].age > TRAIL_LIFE) tr.pts.pop();
+    if (!tr.active && tr.pts.length === 0) delete trails[key];
   }
 }
 
@@ -191,78 +197,75 @@ function drawBlobs(t) {
 function drawRibbons(t) {
   actx.save();
   actx.scale(RES, RES);
-  actx.globalCompositeOperation = "screen"; // blends colors without blowing out to white
-  actx.lineCap = "round";
-  actx.lineJoin = "round";
+  actx.globalCompositeOperation = "screen";
 
   for (const key in trails) {
     const tr = trails[key];
-    const pts = tr.pts;
-    if (pts.length < 3) continue;
+    // start the trail at the live fingertip so it is always attached
+    const raw = tr.active ? [{ x: tr.head.x, y: tr.head.y, age: 0 }, ...tr.pts] : tr.pts;
+    if (raw.length < 2) continue;
+    const path = chaikin(chaikin(raw)); // round off corners from tracking jitter
 
     const [hexA, hexB] = FINGER_COLORS[tr.f];
-    const nextB = FINGER_COLORS[(tr.f + 1) % 5][1];
-    // colors slowly breathe between their pair so it never looks static
-    const blend = noise(tr.f * 10, t * 0.2);
-    const cA = rgb[hexA], cB = rgb[hexB], cN = rgb[nextB];
-    const strandColors = [
-      [cA, mix(cA, cB, blend)],
-      [mix(cA, cB, 0.5), cB],
-      [cA, mix(cB, cN, blend)],
-    ];
+    const breathe = noise(tr.f * 10, t * 0.2) * 0.4;
+    const spA = sprites[hexA], spB = sprites[hexB];
 
-    for (let s = 0; s < STRANDS; s++) {
-      const path = strandPath(pts, s, t);
-      const head = path[0], tail = path[path.length - 1];
-      const [c1, c2] = strandColors[s % strandColors.length];
+    // walk the smoothed path and stamp soft glows at even spacing
+    let carry = 0;
+    for (let i = 0; i < path.length - 1; i++) {
+      const a = path[i], b = path[i + 1];
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      let d = carry;
+      while (d <= segLen) {
+        const u = segLen ? d / segLen : 0;
+        const age = a.age + (b.age - a.age) * u;
+        const k = Math.min(1, age / TRAIL_LIFE); // 0 at fingertip, 1 at tail
+        const x = a.x + (b.x - a.x) * u;
+        const y = a.y + (b.y - a.y) * u;
+        const r = BODY * (0.6 + k * (SPREAD - 0.6));
+        const alpha = Math.pow(1 - k, 1.6) * BRIGHTNESS;
+        const melt = Math.min(1, k * 1.2 + breathe);
 
-      const grad = actx.createLinearGradient(head.x, head.y, tail.x, tail.y);
-      grad.addColorStop(0, rgba(c1, 0.75));
-      grad.addColorStop(0.5, rgba(mix(c1, c2, 0.6), 0.5));
-      grad.addColorStop(1, rgba(c2, 0));
+        actx.globalAlpha = alpha * (1 - melt);
+        actx.drawImage(spA, x - r, y - r, r * 2, r * 2);
+        actx.globalAlpha = alpha * melt;
+        actx.drawImage(spB, x - r, y - r, r * 2, r * 2);
 
-      // wide hazy pass
-      actx.strokeStyle = grad;
-      actx.globalAlpha = 0.25;
-      actx.lineWidth = 36 - s * 7;
-      tracePath(path);
-      actx.stroke();
-
-      // fine luminous thread
-      actx.globalAlpha = 0.5;
-      actx.lineWidth = 2;
-      actx.stroke();
+        d += Math.max(2, r * 0.3);
+      }
+      carry = d - segLen;
     }
   }
   actx.restore();
 }
 
-// offsets each strand sideways with a travelling wave so they twist around each other
-function strandPath(pts, s, t) {
-  const out = [];
-  const n = pts.length;
-  for (let i = 0; i < n; i++) {
-    const p = pts[i];
-    const q = pts[Math.min(i + 1, n - 1)];
-    const r = pts[Math.max(i - 1, 0)];
-    let nx = -(q.y - r.y), ny = q.x - r.x;
-    const len = Math.hypot(nx, ny) || 1;
-    nx /= len; ny /= len;
-    const k = i / (n - 1);
-    const amp = 3 + k * UNRAVEL;
-    const off = Math.sin(i * WAVE - t * 1.2 + s * 2.1) * amp;
-    out.push({ x: p.x + nx * off, y: p.y + ny * off });
+// corner-cutting smoothing; also smooths the age values
+function chaikin(pts) {
+  if (pts.length < 3) return pts;
+  const out = [pts[0]];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p = pts[i], q = pts[i + 1];
+    out.push({ x: p.x * 0.75 + q.x * 0.25, y: p.y * 0.75 + q.y * 0.25, age: p.age * 0.75 + q.age * 0.25 });
+    out.push({ x: p.x * 0.25 + q.x * 0.75, y: p.y * 0.25 + q.y * 0.75, age: p.age * 0.25 + q.age * 0.75 });
   }
+  out.push(pts[pts.length - 1]);
   return out;
 }
 
-function tracePath(path) {
-  actx.beginPath();
-  actx.moveTo(path[0].x, path[0].y);
-  for (let i = 1; i < path.length - 1; i++) {
-    const mx = (path[i].x + path[i + 1].x) / 2;
-    const my = (path[i].y + path[i + 1].y) / 2;
-    actx.quadraticCurveTo(path[i].x, path[i].y, mx, my);
+// one soft round glow image per palette color, reused for every stamp
+function makeSprites() {
+  for (const hex of [AQUA, LIGHT_AQUA, CORAL, TANGERINE, WARM_WHITE]) {
+    const c = rgb[hex];
+    const cv = document.createElement("canvas");
+    cv.width = cv.height = 64;
+    const g = cv.getContext("2d");
+    const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, rgba(c, 1));
+    grad.addColorStop(0.4, rgba(c, 0.55));
+    grad.addColorStop(1, rgba(c, 0));
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 64, 64);
+    sprites[hex] = cv;
   }
 }
 
@@ -275,17 +278,19 @@ function drawFingertipLights() {
     const c = rgb[FINGER_COLORS[tr.f][0]];
     const { x, y } = tr.head;
 
-    const halo = ctx.createRadialGradient(x, y, 0, x, y, 34);
-    halo.addColorStop(0, rgba(c, 0.55));
+    const halo = ctx.createRadialGradient(x, y, 0, x, y, 40);
+    halo.addColorStop(0, rgba(c, 0.7));
+    halo.addColorStop(0.35, rgba(c, 0.3));
     halo.addColorStop(1, rgba(c, 0));
     ctx.fillStyle = halo;
-    ctx.fillRect(x - 34, y - 34, 68, 68);
+    ctx.fillRect(x - 40, y - 40, 80, 80);
 
-    const core = ctx.createRadialGradient(x, y, 0, x, y, 7);
-    core.addColorStop(0, "rgba(255,255,255,0.95)");
+    const core = ctx.createRadialGradient(x, y, 0, x, y, 9);
+    core.addColorStop(0, "rgba(255,255,255,1)");
+    core.addColorStop(0.5, rgba(mix(c, { r: 255, g: 255, b: 255 }, 0.6), 0.8));
     core.addColorStop(1, rgba(c, 0));
     ctx.fillStyle = core;
-    ctx.fillRect(x - 7, y - 7, 14, 14);
+    ctx.fillRect(x - 9, y - 9, 18, 18);
   }
   ctx.restore();
 }
